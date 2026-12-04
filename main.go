@@ -41,6 +41,10 @@ func main() {
 }
 
 func run(ctx context.Context, ink pen, arguments []string) error {
+	if len(arguments) == 1 && arguments[0] == "init" {
+		_, err := fmt.Fprint(os.Stdout, shellFunction)
+		return err
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -61,7 +65,7 @@ func run(ctx context.Context, ink pen, arguments []string) error {
 			return err
 		}
 	}
-	secrets, err := store.Open(ctx, cmp.Or(settings.Store, store.DefaultKind()), directory("XDG_STATE_HOME", ".local/state"))
+	secrets, err := store.Open(ctx, settings.Store, directory("XDG_STATE_HOME", ".local/state"))
 	if err != nil {
 		return err
 	}

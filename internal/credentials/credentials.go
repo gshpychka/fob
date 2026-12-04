@@ -4,6 +4,7 @@ package credentials
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/gshpychka/fob/internal/portal"
@@ -25,11 +26,16 @@ const minimumLifetime = 15 * time.Minute
 func (p Provider) Get(ctx context.Context, accountID, roleName string) (portal.RoleCredentials, error) {
 	name := "role." + accountID + "." + roleName
 	var issued portal.RoleCredentials
-	// A stored set that fails to read is replaced like one that has expired.
-	if secret, err := p.Secrets.Get(ctx, name); err == nil && json.Unmarshal(secret, &issued) == nil {
-		if time.Until(issued.Expiration) > minimumLifetime {
+	cached, err := p.Secrets.Get(ctx, name)
+	switch {
+	case err == nil:
+		err = json.Unmarshal(cached, &issued)
+		clear(cached)
+		if err == nil && time.Until(issued.Expiration) > minimumLifetime {
 			return issued, nil
 		}
+	case !errors.Is(err, store.ErrNotFound):
+		return portal.RoleCredentials{}, err
 	}
 	accessToken, err := p.Session.AccessToken(ctx)
 	if err != nil {
@@ -42,5 +48,9 @@ func (p Provider) Get(ctx context.Context, accountID, roleName string) (portal.R
 	if err != nil {
 		return portal.RoleCredentials{}, err
 	}
-	return issued, p.Secrets.Set(ctx, name, secret)
+	defer clear(secret)
+	if err := p.Secrets.Set(ctx, name, secret); err != nil {
+		return portal.RoleCredentials{}, err
+	}
+	return issued, nil
 }

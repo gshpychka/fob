@@ -17,7 +17,7 @@ import (
 type Settings struct {
 	// The IAM Identity Center instance to sign in to.
 	session.Instance
-	// Store names where secrets rest; left empty, it is the platform's default.
+	// Store selects the backend for a new store or asserts the backend of an existing store.
 	Store store.Kind `json:"store,omitempty"`
 }
 

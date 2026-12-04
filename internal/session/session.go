@@ -73,6 +73,7 @@ func (s Session) Login(ctx context.Context, present func(Approval)) (time.Time, 
 	if err != nil {
 		return time.Time{}, err
 	}
+	defer clear(secret)
 	return signIn.ExpiresAt, s.Secrets.Set(ctx, secretName, secret)
 }
 
@@ -113,12 +114,12 @@ func (s Session) AccessToken(ctx context.Context) (string, error) {
 	if errors.Is(err, store.ErrNotFound) {
 		return "", ErrSignedOut
 	}
-	var signIn record
-	if err == nil {
-		err = json.Unmarshal(secret, &signIn)
-	}
 	if err != nil {
-		// A stored sign-in that fails to read is over.
+		return "", err
+	}
+	defer clear(secret)
+	var signIn record
+	if err := json.Unmarshal(secret, &signIn); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrSignedOut, err)
 	}
 	if signIn.Instance != s.Instance || !time.Now().Before(signIn.ExpiresAt) {

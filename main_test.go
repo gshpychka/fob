@@ -117,3 +117,21 @@ func TestSyncReplacesAForeignConfigOnlyWithConsent(t *testing.T) {
 		}
 	}
 }
+
+type lockedStore struct{ err error }
+
+func (s lockedStore) Get(context.Context, string) ([]byte, error) { return nil, s.err }
+func (s lockedStore) Set(context.Context, string, []byte) error   { panic("unexpected store write") }
+
+func TestLockedStoreStopsLoginAndCredentialProcess(t *testing.T) {
+	failure := errors.New("cannot unlock the store")
+	secrets := lockedStore{failure}
+	for _, args := range [][]string{{"login"}, {"creds", "111111111111", "Admin"}} {
+		var output bytes.Buffer
+		a := app{stdout: &output, session: session.Session{Secrets: secrets}, credentials: credentials.Provider{Secrets: secrets}}
+		err := a.run(t.Context(), args)
+		if !errors.Is(err, failure) || errors.Is(err, session.ErrSignedOut) || output.Len() != 0 {
+			t.Fatalf("%v with a locked store: output %q, error %v", args, output.String(), err)
+		}
+	}
+}

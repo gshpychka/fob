@@ -33,6 +33,9 @@
             pkgs.fzf
             pkgs.age
           ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            (pkgs.callPackage ./nix/age-plugin-tpm.nix { })
+          ]
           ++ formatTools pkgs;
         };
       });
@@ -46,17 +49,26 @@
         }
       );
 
-      checks = forAllSystems (pkgs: {
-        # runs the tests
-        package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        # copy out of the read-only store so treefmt can rewrite in place,
-        # then fail if anything changed
-        treefmt = pkgs.runCommand "check-treefmt" { nativeBuildInputs = formatTools pkgs; } ''
-          cp -r --no-preserve=mode,ownership ${self} src
-          cd src
-          HOME=$TMPDIR treefmt --no-cache --fail-on-change --tree-root .
-          touch $out
-        '';
-      });
+      checks = forAllSystems (
+        pkgs:
+        let
+          fob = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        in
+        {
+          # runs the tests
+          package = fob;
+          # copy out of the read-only store so treefmt can rewrite in place,
+          # then fail if anything changed
+          treefmt = pkgs.runCommand "check-treefmt" { nativeBuildInputs = formatTools pkgs; } ''
+            cp -r --no-preserve=mode,ownership ${self} src
+            cd src
+            HOME=$TMPDIR treefmt --no-cache --fail-on-change --tree-root .
+            touch $out
+          '';
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          tpm-store = import ./nix/tpm-store-test.nix { inherit pkgs fob; };
+        }
+      );
     };
 }

@@ -65,8 +65,6 @@ func (a app) run(ctx context.Context, arguments []string) error {
 		err = a.login(ctx, force)
 	case len(arguments) == 1 && arguments[0] == "sync":
 		err = a.sync(ctx)
-	case len(arguments) == 1 && arguments[0] == "init":
-		_, err = fmt.Fprint(a.stdout, shellFunction)
 	case len(arguments) == 3 && arguments[0] == "creds":
 		err = a.creds(ctx, arguments[1], arguments[2])
 	}

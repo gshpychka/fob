@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 // Locations of the age tools; a build pins them with -X.
@@ -19,16 +21,14 @@ var (
 
 // keeper binds the key of a sealed store to this machine.
 type keeper interface {
-	// newKey makes a key, in the form that is kept at rest.
 	newKey(ctx context.Context) ([]byte, error)
-	// identity returns the age identity that a key gives on this machine.
-	identity(ctx context.Context, key []byte) ([]byte, error)
+	identity(ctx context.Context, key []byte) (ageIdentity, error)
 }
 
 // keyVariable names the environment variable that can hold the key of a sealed store.
 const keyVariable = "FOB_STORE_KEY"
 
-// storeKey returns the key in the environment, or the one kept in dir, which is made on first use.
+// storeKey is called under the store's initialization lock.
 func storeKey(ctx context.Context, keeper keeper, dir string) ([]byte, error) {
 	if key := os.Getenv(keyVariable); key != "" {
 		return []byte(key), nil
@@ -44,12 +44,23 @@ func storeKey(ctx context.Context, keeper keeper, dir string) ([]byte, error) {
 	return key, kept.Set(ctx, "key", key)
 }
 
-// sealed keeps each secret in a file, encrypted with age to one identity.
-//
-// https://age-encryption.org
+// sealed holds only the at-rest key between operations.
 type sealed struct {
-	files    files
-	identity []byte
+	files  files
+	key    []byte
+	keeper keeper
+}
+
+type ageIdentity struct {
+	data      []byte
+	plugin    string
+	recipient string // TPM public recipient
+	pin       []byte // TPM authorization
+}
+
+func (id ageIdentity) clear() {
+	clear(id.pin)
+	clear(id.data)
 }
 
 func (s sealed) Get(ctx context.Context, name string) ([]byte, error) {
@@ -57,47 +68,132 @@ func (s sealed) Get(ctx context.Context, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.age(ctx, "--decrypt", ciphertext)
+	id, err := s.keeper.identity(ctx, s.key)
+	if err != nil {
+		return nil, err
+	}
+	defer id.clear()
+	return id.decrypt(ctx, ciphertext, false)
 }
 
 func (s sealed) Set(ctx context.Context, name string, secret []byte) error {
-	ciphertext, err := s.age(ctx, "--encrypt", secret)
+	id, err := s.keeper.identity(ctx, s.key)
+	if err != nil {
+		return err
+	}
+	defer id.clear()
+	ciphertext, err := id.encrypt(ctx, secret)
 	if err != nil {
 		return err
 	}
 	return s.files.Set(ctx, name, ciphertext)
 }
 
-// age runs age over input in one mode; the identity is both the recipient and the key.
-func (s sealed) age(ctx context.Context, mode string, input []byte) ([]byte, error) {
-	// age reads an identity from a file, and a pipe is one that stays off the disk.
+func (id ageIdentity) encrypt(ctx context.Context, secret []byte) ([]byte, error) {
+	if id.recipient == "" {
+		return id.age(ctx, "--encrypt", secret)
+	}
+	cmd := exec.CommandContext(ctx, agePath, "--encrypt", "--recipient", id.recipient)
+	ciphertext, err := runPrivate(cmd, secret)
+	if err != nil {
+		return nil, err
+	}
+	// Encryption uses only the public recipient. Verify that this device and PIN
+	// can actually recover the file before replacing a working credential.
+	if _, err := id.decrypt(ctx, ciphertext, true); err != nil {
+		return nil, fmt.Errorf("verify TPM encryption: %w", err)
+	}
+	return ciphertext, nil
+}
+
+func (id ageIdentity) decrypt(ctx context.Context, ciphertext []byte, discard bool) ([]byte, error) {
+	if id.recipient == "" {
+		return id.age(ctx, "--decrypt", ciphertext)
+	}
+	key := make([]byte, 0, len(id.pin)+1+len(id.data))
+	key = append(key, id.pin...)
+	key = append(key, '\n')
+	key = append(key, id.data...)
+	defer clear(key)
+	return runWithIdentity(exec.CommandContext(ctx, id.plugin, "--fob-decrypt"), key, ciphertext, discard)
+}
+
+// age handles the original identity formats through age's identity file interface.
+func (id ageIdentity) age(ctx context.Context, mode string, input []byte) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, agePath, mode, "--identity", "/dev/fd/3")
+	cmd.Env = helperEnv()
+	if filepath.IsAbs(id.plugin) {
+		cmd.Env = append(cmd.Env, "PATH="+filepath.Dir(id.plugin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	return runWithIdentity(cmd, id.data, input, false)
+}
+
+// runWithIdentity passes key on its own anonymous pipe, separate from stdin.
+func runWithIdentity(cmd *exec.Cmd, key, input []byte, discard bool) ([]byte, error) {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
+	cmd.ExtraFiles = []*os.File{reader}
+	done := make(chan error, 1)
 	go func() {
-		defer writer.Close()
-		writer.Write(s.identity)
+		_, err := writer.Write(key)
+		writer.Close()
+		done <- err
 	}()
-	age := exec.CommandContext(ctx, agePath, mode, "--identity", "/dev/fd/3")
-	// The first extra file is the command's descriptor 3.
-	age.ExtraFiles = []*os.File{reader}
-	if filepath.IsAbs(agePluginSEPath) {
-		// age resolves the plugin of an identity on PATH.
-		age.Env = append(os.Environ(), "PATH="+filepath.Dir(agePluginSEPath)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var output []byte
+	if discard {
+		// A nil stdout sends plaintext directly to /dev/null in the helper.
+		err = runPrivateTo(cmd, input, nil)
+	} else {
+		output, err = runPrivate(cmd, input)
 	}
-	return run(age, input)
-}
-
-// run feeds input to a command and returns what it prints.
-func run(command *exec.Cmd, input []byte) ([]byte, error) {
-	command.Stdin = bytes.NewReader(input)
-	var diagnostics bytes.Buffer
-	command.Stderr = &diagnostics
-	output, err := command.Output()
+	reader.Close() // wake the writer even if the command failed to start
+	writeErr := <-done
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(command.Path), err, bytes.TrimSpace(diagnostics.Bytes()))
+		return nil, err
+	}
+	if writeErr != nil {
+		clear(output)
+		return nil, fmt.Errorf("send identity to %s: %w", filepath.Base(cmd.Path), writeErr)
 	}
 	return output, nil
+}
+
+// helperEnv keeps store keys out of subprocess environments and selects the
+// physical TPM even if the caller has configured the plugin's test simulator.
+func helperEnv() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		switch name {
+		case keyVariable, "AGE_TPM_PIN", "_AGE_TPM_SIMULATOR", "AGEDEBUG":
+			continue
+		}
+		env = append(env, entry)
+	}
+	return env
+}
+
+// Helpers that touch private material may emit partial plaintext on failure or
+// include their inputs in diagnostics. Only return successful stdout.
+func runPrivate(cmd *exec.Cmd, input []byte) ([]byte, error) {
+	var stdout bytes.Buffer
+	if err := runPrivateTo(cmd, input, &stdout); err != nil {
+		clear(stdout.Bytes())
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+func runPrivateTo(cmd *exec.Cmd, input []byte, output io.Writer) error {
+	if cmd.Env == nil {
+		cmd.Env = helperEnv()
+	}
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.Stdout = output
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(cmd.Path), err)
+	}
+	return nil
 }

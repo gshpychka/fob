@@ -1,0 +1,260 @@
+diff --git a/cmd/age-plugin-tpm/fob.go b/cmd/age-plugin-tpm/fob.go
+new file mode 100644
+index 0000000..147580d
+--- /dev/null
++++ b/cmd/age-plugin-tpm/fob.go
+@@ -0,0 +1,66 @@
++package main
++
++import (
++	"errors"
++	"io"
++	"os"
++
++	"filippo.io/age"
++	"github.com/foxboron/age-plugin-tpm/plugin"
++	"github.com/google/go-tpm/tpm2/transport"
++	"github.com/google/go-tpm/tpm2/transport/linuxtpm"
++)
++
++// Fob supplies authorization on an anonymous pipe. The environment and command
++// line contain no PIN. Fob modes always open the kernel TPM resource manager.
++func runFobCommand() error {
++	tpm, err := linuxtpm.Open("/dev/tpmrm0")
++	if err != nil {
++		return err
++	}
++	defer tpm.Close()
++	auth := os.NewFile(3, "fob-authorization")
++	if auth == nil {
++		return errors.New("missing Fob authorization descriptor")
++	}
++	defer auth.Close()
++	return runFob(tpm, pluginOptions.FobGenerate, auth, os.Stdin, os.Stdout)
++}
++
++func runFob(tpm transport.TPMCloser, generate bool, auth, input io.Reader, output io.Writer) error {
++	var frame [33]byte
++	defer clear(frame[:])
++	if _, err := io.ReadFull(auth, frame[:]); err != nil || frame[32] != '\n' {
++		return errors.New("invalid Fob authorization frame")
++	}
++	pin := frame[:32]
++	if generate {
++		i, recipient, err := plugin.CreateIdentity(tpm, pin)
++		if err != nil {
++			return err
++		}
++		return plugin.MarshalIdentity(i, recipient, output)
++	}
++	i, err := plugin.ParseIdentity(auth)
++	if err != nil {
++		return errors.New("invalid Fob TPM identity")
++	}
++	if i.Version != 2 || !i.HasPIN() {
++		return errors.New("Fob requires a PIN-protected TPM identity")
++	}
++	public, err := i.Public.Contents()
++	if err != nil {
++		return errors.New("invalid Fob TPM public area")
++	}
++	attrs := public.ObjectAttributes
++	if !attrs.FixedTPM || !attrs.FixedParent || !attrs.SensitiveDataOrigin {
++		return errors.New("Fob requires a non-migratable TPM-generated key")
++	}
++	i.Callbacks(nil, tpm, func() ([]byte, error) { return pin, nil })
++	plaintext, err := age.Decrypt(input, i)
++	if err != nil {
++		return err
++	}
++	_, err = io.Copy(output, plaintext)
++	return err
++}
+diff --git a/cmd/age-plugin-tpm/fob_test.go b/cmd/age-plugin-tpm/fob_test.go
+new file mode 100644
+index 0000000..e24eece
+--- /dev/null
++++ b/cmd/age-plugin-tpm/fob_test.go
+@@ -0,0 +1,105 @@
++package main
++
++import (
++	"bytes"
++	"io"
++	"strings"
++	"testing"
++
++	"filippo.io/age"
++	"github.com/foxboron/age-plugin-tpm/plugin"
++	"github.com/google/go-tpm/tpm2"
++	"github.com/google/go-tpm/tpm2/transport"
++	"github.com/google/go-tpm/tpm2/transport/simulator"
++)
++
++type checkWire struct {
++	transport.TPMCloser
++	pin []byte
++	t   *testing.T
++}
++
++func (w checkWire) Send(command []byte) ([]byte, error) {
++	if bytes.Contains(command, w.pin) {
++		w.t.Fatal("TPM command exposed the authorization value")
++	}
++	return w.TPMCloser.Send(command)
++}
++
++func TestFobTPM(t *testing.T) {
++	plugin.SetLogger(io.Discard)
++	sim, err := simulator.OpenSimulator()
++	if err != nil {
++		t.Fatal(err)
++	}
++	const pin = "1234567890abcdefghijklmnopqrstuv"
++	w := checkWire{sim, []byte(pin), t}
++
++	var identity bytes.Buffer
++	if err := runFob(w, true, strings.NewReader(pin+"\n"), nil, &identity); err != nil {
++		t.Fatal(err)
++	}
++	i, err := plugin.ParseIdentity(bytes.NewReader(identity.Bytes()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	public, err := i.Public.Contents()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a := public.ObjectAttributes; !a.FixedTPM || !a.FixedParent || !a.SensitiveDataOrigin {
++		t.Fatal("generated TPM key lacks the required creation attributes")
++	}
++	for _, unset := range []func(*tpm2.TPMAObject){
++		func(a *tpm2.TPMAObject) { a.FixedTPM = false },
++		func(a *tpm2.TPMAObject) { a.FixedParent = false },
++		func(a *tpm2.TPMAObject) { a.SensitiveDataOrigin = false },
++	} {
++		modified := *public
++		unset(&modified.ObjectAttributes)
++		weak := *i
++		weak.Public = tpm2.New2B(modified)
++		err := runFob(w, false, strings.NewReader(pin+"\n"+weak.String()), strings.NewReader(""), io.Discard)
++		if err == nil || err.Error() != "Fob requires a non-migratable TPM-generated key" {
++			t.Fatalf("unexpected result for a TPM key with weaker attributes: %v", err)
++		}
++	}
++	r, err := i.Recipient()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var ciphertext bytes.Buffer
++	encrypted, err := age.Encrypt(&ciphertext, r)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := io.WriteString(encrypted, "fixture"); err != nil {
++		t.Fatal(err)
++	}
++	if err := encrypted.Close(); err != nil {
++		t.Fatal(err)
++	}
++
++	decrypt := func(tpm transport.TPMCloser, pin string) (string, error) {
++		var plaintext bytes.Buffer
++		err := runFob(tpm, false, strings.NewReader(pin+"\n"+identity.String()), bytes.NewReader(ciphertext.Bytes()), &plaintext)
++		return plaintext.String(), err
++	}
++	if plaintext, err := decrypt(w, pin); err != nil || plaintext != "fixture" {
++		t.Fatalf("decrypt: %v", err)
++	}
++	if _, err := decrypt(w, strings.Repeat("X", 32)); err == nil {
++		t.Fatal("decryption accepted the wrong authorization")
++	}
++	if err := sim.Close(); err != nil {
++		t.Fatal(err)
++	}
++	other, err := simulator.OpenSimulator()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer other.Close()
++	if _, err := decrypt(other, pin); err == nil {
++		t.Fatal("another TPM decrypted the ciphertext")
++	}
++}
+diff --git a/cmd/age-plugin-tpm/main.go b/cmd/age-plugin-tpm/main.go
+index 98d580f..e2f3bb4 100644
+--- a/cmd/age-plugin-tpm/main.go
++++ b/cmd/age-plugin-tpm/main.go
+@@ -17,6 +17,8 @@ import (
+ )
+ 
+ type PluginOptions struct {
++	FobGenerate       bool
++	FobDecrypt        bool
+ 	AgePlugin         string
+ 	Convert           bool
+ 	Generate          bool
+@@ -47,7 +49,7 @@ var (
+ 		Use:     "age-plugin-tpm",
+ 		Long:    "age-plugin-tpm is a tool to generate age compatible identities backed by a TPM.",
+ 		Example: example,
+-		Version: version,
++		Version: version + "+fob-hmac.1",
+ 		RunE:    RunPlugin,
+ 	}
+ )
+@@ -155,6 +157,9 @@ func RunCli(cmd *cobra.Command, tpm transport.TPMCloser, in io.Reader, out io.Wr
+ }
+ 
+ func RunPlugin(cmd *cobra.Command, args []string) error {
++	if pluginOptions.FobGenerate || pluginOptions.FobDecrypt {
++		return runFobCommand()
++	}
+ 	switch pluginOptions.AgePlugin {
+ 	case "recipient-v1":
+ 		plugin.Log.Println("Got recipient-v1")
+@@ -244,6 +249,10 @@ func pluginFlags(cmd *cobra.Command, opts *PluginOptions) {
+ 	// Old style recipient
+ 	flags.BoolVar(&pluginOptions.OldStyleRecipient, "tpm-recipient", false, "Use the old-style tpm recipient instead of the new p256tag recipient.")
+ 
++	flags.BoolVar(&opts.FobGenerate, "fob-generate", false, "Generate a Fob TPM identity using authorization on fd 3.")
++	flags.BoolVar(&opts.FobDecrypt, "fob-decrypt", false, "Decrypt stdin with Fob authorization and identity on fd 3.")
++	cmd.MarkFlagsMutuallyExclusive("fob-generate", "fob-decrypt")
++
+ 	// Hidden commands
+ 	flags.BoolVar(&pluginOptions.Decrypt, "decrypt", false, "wip")
+ 	flags.BoolVar(&pluginOptions.Encrypt, "encrypt", false, "wip")
+diff --git a/plugin/tpmkeyexchange.go b/plugin/tpmkeyexchange.go
+index ef3abd7..00f0817 100644
+--- a/plugin/tpmkeyexchange.go
++++ b/plugin/tpmkeyexchange.go
+@@ -48,8 +48,12 @@ func (t *TPMKeyExchange) ECDH(remoteKey *ecdh.PublicKey) ([]byte, error) {
+ 	}
+ 	defer FlushHandle(t.tpm, handle.Handle)
+ 
+-	// Add the AuthSession for the handle
+-	handle.Auth = tpm2.PasswordAuth(t.pin)
++	// Authenticate the operation without sending the PIN on the TPM bus.
++	// This same session encrypts the returned ECDH shared secret.
++	handle.Auth = tpm2.HMAC(tpm2.TPMAlgSHA256, 16,
++		tpm2.Auth(t.pin),
++		tpm2.AESEncryption(128, tpm2.EncryptOut),
++		tpm2.Salted(srkHandle.Handle, *srkPublic))
+ 
+ 	p, err := nistec.NewP256Point().SetBytes(remoteKey.Bytes())
+ 	if err != nil {
+@@ -70,13 +74,7 @@ func (t *TPMKeyExchange) ECDH(remoteKey *ecdh.PublicKey) ([]byte, error) {
+ 		),
+ 	}
+ 
+-	// Execute the ECDHZGen command, we also add session encryption.
+-	// In this case the session encryption only encrypts the private part going out of the TPM, which is the shared
+-	// session key we are using in our kdf.
+-	ecdhRsp, err := ecdh.Execute(t.tpm,
+-		tpm2.HMAC(tpm2.TPMAlgSHA256, 16,
+-			tpm2.AESEncryption(128, tpm2.EncryptOut),
+-			tpm2.Salted(srkHandle.Handle, *srkPublic)))
++	ecdhRsp, err := ecdh.Execute(t.tpm)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed ecdhzgen: %v", err)
+ 	}

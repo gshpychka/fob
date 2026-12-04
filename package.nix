@@ -2,10 +2,15 @@
   lib,
   stdenv,
   buildGoModule,
+  callPackage,
+  systemd,
   age,
   age-plugin-se,
   fzf,
 }:
+let
+  tpmPlugin = callPackage ./nix/age-plugin-tpm.nix { };
+in
 buildGoModule {
   pname = "fob";
   version = "0.1.0";
@@ -28,6 +33,10 @@ buildGoModule {
     "-X main.fzfPath=${lib.getExe fzf}"
     "-X github.com/gshpychka/fob/internal/store.agePath=${age}/bin/age"
     "-X github.com/gshpychka/fob/internal/store.ageKeygenPath=${age}/bin/age-keygen"
+  ]
+  ++ lib.optionals stdenv.hostPlatform.isLinux [
+    "-X github.com/gshpychka/fob/internal/store.agePluginTPMPath=${lib.getExe tpmPlugin}"
+    "-X github.com/gshpychka/fob/internal/store.systemdCredsPath=${systemd}/bin/systemd-creds"
   ]
   # the Secure Enclave store exists only on macOS
   ++ lib.optionals stdenv.hostPlatform.isDarwin [
