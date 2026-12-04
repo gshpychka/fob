@@ -56,6 +56,7 @@ type ageIdentity struct {
 	plugin    string
 	recipient string // TPM public recipient
 	pin       []byte // TPM authorization
+	tpm       tpmHelper
 }
 
 func (id ageIdentity) clear() {
@@ -115,7 +116,11 @@ func (id ageIdentity) decrypt(ctx context.Context, ciphertext []byte, discard bo
 	key = append(key, '\n')
 	key = append(key, id.data...)
 	defer clear(key)
-	return runWithIdentity(exec.CommandContext(ctx, id.plugin, "--fob-decrypt"), key, ciphertext, discard)
+	out, err := runWithIdentity(exec.CommandContext(ctx, id.plugin, "--fob-decrypt"), key, ciphertext, discard)
+	if err != nil {
+		return nil, id.tpm.failure(err)
+	}
+	return out, nil
 }
 
 // age handles the original identity formats through age's identity file interface.

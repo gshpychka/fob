@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +44,20 @@ func main() {
 func run(ctx context.Context, ink pen, arguments []string) error {
 	if len(arguments) == 1 && arguments[0] == "init" {
 		_, err := fmt.Fprint(os.Stdout, shellFunction)
+		return err
+	}
+	if len(arguments) > 0 && arguments[0] == "keygen" {
+		if (len(arguments) != 2 && len(arguments) != 3) || arguments[1] != "tpm" || (len(arguments) == 3 && arguments[2] != "--json") {
+			return errUsage
+		}
+		key, err := store.GenerateTPMKey(ctx)
+		if err != nil {
+			return err
+		}
+		if len(arguments) == 3 {
+			return json.NewEncoder(os.Stdout).Encode(string(key))
+		}
+		_, err = os.Stdout.Write(key)
 		return err
 	}
 	home, err := os.UserHomeDir()

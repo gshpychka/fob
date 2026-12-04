@@ -57,12 +57,27 @@ func openSelected(ctx context.Context, requested Kind, dir string, open func(Kin
 		if err := json.Unmarshal(data, &current); err != nil {
 			return nil, fmt.Errorf("reading %s: %w", path, err)
 		}
-		if err := current.check(requested, dir); err != nil {
-			return nil, err
+		checkErr := current.check(requested, dir)
+		if checkErr == nil {
+			return open(current.Backend, false)
 		}
-		return open(current.Backend, false)
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
+		// A failed first enrollment can leave just the TPM selection. Adopt
+		// a provisioned key only if the local key and secrets are both absent.
+		envKey := os.Getenv(keyVariable)
+		if current.Backend != TPM || current.EnvironmentKey || !errors.Is(checkErr, fs.ErrNotExist) ||
+			!(strings.HasPrefix(envKey, brokerKeyPrefix) || strings.HasPrefix(envKey, tpmKeyPrefix)) {
+			return nil, checkErr
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "key")); !errors.Is(err, fs.ErrNotExist) {
+			return nil, checkErr
+		}
+		if populated, err := hasSecrets(dir, false); err != nil {
+			return nil, err
+		} else if populated {
+			return nil, checkErr
+		}
+		requested = TPM
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	chosen, generatingKey, err := firstSelection(requested, dir)
@@ -149,7 +164,7 @@ func lockStore(ctx context.Context, dir *os.File) error {
 
 func firstSelection(requested Kind, dir string) (selection, bool, error) {
 	var none selection
-	diskTPM, err := hasPrefix(filepath.Join(dir, "key"), tpmKeyPrefix)
+	diskTPM, err := hasPrefix(filepath.Join(dir, "key"), tpmFamilyPrefix)
 	diskKey := !errors.Is(err, fs.ErrNotExist)
 	if diskKey && err != nil {
 		return none, false, err
@@ -159,7 +174,7 @@ func firstSelection(requested Kind, dir string) (selection, bool, error) {
 		return none, false, err
 	}
 	envKey := os.Getenv(keyVariable)
-	envTPM := strings.HasPrefix(envKey, tpmKeyPrefix)
+	envTPM := strings.HasPrefix(envKey, tpmFamilyPrefix)
 	if diskKey && envKey != "" && diskTPM != envTPM {
 		return none, false, fmt.Errorf("local key and %s select different backends: use separate state directories", keyVariable)
 	}
@@ -262,6 +277,9 @@ func legacyKind() Kind {
 func defaultStoreKind() (Kind, error) {
 	if runtime.GOOS != "linux" {
 		return legacyKind(), nil
+	}
+	if broker, err := brokerConfigured(); broker || err != nil {
+		return TPM, err
 	}
 	// age-plugin-tpm opens the Linux TPM 2.0 resource manager for both
 	// reading and writing. An error after selecting it propagates to the caller.

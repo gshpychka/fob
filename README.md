@@ -33,8 +33,11 @@ the TPM backend requires age 1.3 or later, `systemd-creds` 259 or later,
 and the Fob build of age-plugin-tpm. The Nix package includes these tools.
 For a Go installation, apply [Fob's plugin patch](nix/age-plugin-tpm-hmac.patch)
 in an [age-plugin-tpm v1.0.1 checkout](https://github.com/Foxboron/age-plugin-tpm/tree/v1.0.1)
-with `patch -p1 < /path/to/fob/nix/age-plugin-tpm-hmac.patch`, then run
-`go install ./cmd/age-plugin-tpm` there and put the binary on your `PATH`.
+with `patch -p1 < /path/to/fob/nix/age-plugin-tpm-hmac.patch`.
+For direct-device access, install `./cmd/age-plugin-tpm` with Go.
+For broker access, copy `/path/to/fob/nix/broker/*.go` into `cmd/fob-tpm/`
+in that checkout and install `./cmd/fob-tpm`. Put the installed client
+on your `PATH`. The workstation module installs the system-side worker.
 
 A line in `~/.zshrc` or `~/.bashrc` lets `fob` set the shell's AWS profile:
 
@@ -75,6 +78,7 @@ background adds the roles granted since, and runs to its end after you pick.
 | --- | --- |
 | `fob login [--force]` | Reuses a valid sign-in and syncs, signing in when needed. `--force` starts a new sign-in. |
 | `fob sync` | Gives each role granted right now a profile in the AWS config file and prints the profile names. |
+| `fob keygen tpm [--json]` | Generates and verifies a user-wrapped TPM key for a secrets manager. `--json` emits one JSON string. |
 | `fob init` | Prints the shell function that exports the profile picked in `fob`. |
 | `fob creds <account-id> <role-name>` | Prints a role's credentials for `credential_process`. The profiles call it, and it keeps the credentials in the store until 15 minutes before they expire. |
 
@@ -91,7 +95,7 @@ background adds the roles granted since, and runs to its end after you pick.
 | `store` | Secrets at rest |
 | --- | --- |
 | `secure-enclave`, the macOS default | Sealed with [age](https://age-encryption.org) to a key in the Mac's Secure Enclave ([age-plugin-se](https://github.com/remko/age-plugin-se)). |
-| `tpm`, the Linux default with read/write access to `/dev/tpmrm0` | Credentials encrypted with age to a private key generated and used inside that TPM. |
+| `tpm`, the Linux default with the Fob TPM broker configured or direct access to `/dev/tpmrm0` | Credentials encrypted with age to a private key generated and used inside that TPM. |
 | `systemd-creds`, the Linux default without access to a TPM | Credentials encrypted with age to a software key protected by [systemd user credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html). |
 | `file` | Plain files that only their owner can read. Select this backend explicitly. |
 
@@ -114,11 +118,49 @@ The PIN and plaintext credential exist in process memory during use. Fob clears
 its temporary authorization buffers when each operation finishes. The caller of
 `credential_process` receives the plaintext AWS credentials.
 
+### NixOS workstations with a shared TPM
+
+Import the module on the host and authorize the account that runs Fob.
+
+```nix
+{
+  imports = [ inputs.fob.nixosModules.tpm ];
+  services.fob-tpm = {
+    enable = true;
+    user = "alice";
+  };
+}
+```
+
+After activating the system configuration, run Fob as that account. The
+systemd worker gets the TPM device permission. The account, Fob CLI, development
+shell and AWS SDK keep their ordinary permissions. Both the host module and the
+project's Fob package must support the broker.
+
+The worker checks the connecting UID on its Unix socket. It can create a
+Fob key and unwrap one age file key for an identity it issued to that UID.
+Its authentication tag covers the UID, identity and PIN. It checks the tag
+before using the identity. Credential payloads are decrypted in the caller's
+processes. A broker-issued key continues to require the broker if its socket
+is stopped. Keys previously enrolled through direct device access retain their
+original requirements.
+
+The worker keeps its ticket authentication key in
+`/var/lib/fob-tpm/broker.key`. Preserve this private state across host
+upgrades. Losing it requires a fresh enrollment and sign-in. A fresh Linux
+store on a host configured for the broker fails closed when enrollment fails.
+
 ### Project keys
 
 A sealed store normally keeps its wrapped key in `$XDG_STATE_HOME/fob/key`.
-To provision a project, put its wrapped key in your secrets manager, choose a
-separate `XDG_STATE_HOME` and export the wrapped value as `FOB_STORE_KEY` in
+For a project, generate its wrapped key directly into the secrets manager.
+On a host called `workstation`, the project shell can provision SOPS directly.
+
+```sh
+fob keygen tpm --json | sops set --value-stdin secrets.yaml '["fob_store_key"]["workstation"]'
+```
+
+Choose a separate `XDG_STATE_HOME` and export the wrapped value as `FOB_STORE_KEY` in
 the project's environment. Fob reads the key from that environment on every
 invocation. For a TPM store it records a fingerprint of the encrypted package in
 `store.json`. The project must supply the matching package on subsequent runs.

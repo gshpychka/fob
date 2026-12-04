@@ -41,7 +41,7 @@ type app struct {
 	remember func() error
 }
 
-var errUsage = errors.New("usage: " + program + " [login [--force] | sync | init | creds <account-id> <role-name>]")
+var errUsage = errors.New("usage: " + program + " [login [--force] | sync | init | keygen tpm [--json] | creds <account-id> <role-name>]")
 
 // loginCommand recognises login and its optional force flag.
 func loginCommand(arguments []string) (force, ok bool) {

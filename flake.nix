@@ -22,6 +22,8 @@
         ];
     in
     {
+      nixosModules.tpm = ./nix/tpm-module.nix;
+
       packages = forAllSystems (pkgs: {
         default = pkgs.callPackage ./package.nix { };
       });

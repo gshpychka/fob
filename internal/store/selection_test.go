@@ -41,11 +41,40 @@ func TestSelectionPinsBackendBeforeTPMProvisioning(t *testing.T) {
 		}
 	}
 	t.Setenv(keyVariable, tpmKeyPrefix+"environment-key")
-	if _, err := openSelected(t.Context(), "", dir, func(Kind, bool) (Store, error) {
-		t.Fatal("replaced interrupted local provisioning with an environment key")
-		return nil, nil
-	}); err == nil {
-		t.Fatal("expected missing local key error")
+	verify := func(kind Kind, first bool) (Store, error) {
+		if kind != TPM || !first {
+			t.Fatal("expected a validated TPM adoption")
+		}
+		return nil, failure
+	}
+	if _, err := openSelected(t.Context(), "", dir, verify); !errors.Is(err, failure) {
+		t.Fatalf("unverified replacement: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, selectionFile))
+	if err != nil || string(data) != "{\"backend\":\"tpm\"}\n" {
+		t.Fatalf("failed adoption changed original marker: %s, %v", data, err)
+	}
+	stored := files{dir: filepath.Join(dir, "secrets")}
+	if err := stored.Set(t.Context(), "session", []byte("ciphertext")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSelected(t.Context(), "", dir, verify); err == nil || errors.Is(err, failure) {
+		t.Fatalf("adopted a different environment key in a nonempty store: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "secrets", "session")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openSelected(t.Context(), "", dir, func(kind Kind, first bool) (Store, error) {
+		if kind != TPM || !first {
+			t.Fatal("missing enrollment verification")
+		}
+		return stored, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(keyVariable, "")
+	if _, err := openSelected(t.Context(), "", dir, verify); err == nil || errors.Is(err, failure) {
+		t.Fatalf("completed adoption failed to pin environment key: %v", err)
 	}
 }
 
@@ -117,6 +146,8 @@ func TestUnmarkedStores(t *testing.T) {
 		{name: "legacy file", secret: "some secret", requested: File, want: File},
 		{name: "sealed data explicitly as file", secret: "age-encryption.org/v1\n...", requested: File},
 		{name: "legacy sealed key explicitly as file", disk: "legacy key", requested: File},
+		{name: "provisioned broker key", disk: brokerKeyPrefix + "encrypted", want: TPM},
+		{name: "broker environment key", env: brokerKeyPrefix + "encrypted", want: TPM, wantEnv: true},
 		{name: "provisioned TPM key", disk: tpmKeyPrefix + "encrypted", want: TPM},
 		{name: "TPM key as software", env: tpmKeyPrefix + "encrypted", requested: SystemdCreds},
 		{name: "TPM override of legacy store", disk: "legacy", env: tpmKeyPrefix + "encrypted"},

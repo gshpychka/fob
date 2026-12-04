@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -14,14 +16,77 @@ import (
 
 // The packaged plugin adds descriptor-based authorization and a salted HMAC
 // authorization session for the private-key operation.
-var agePluginTPMPath = "age-plugin-tpm"
+var (
+	agePluginTPMPath = "age-plugin-tpm"
+	tpmBrokerPath    = "fob-tpm"
+	// NixOS installs this marker alongside the socket policy. Socket failure
+	// must not cause new keys to be generated using another transport.
+	tpmBrokerPolicy = "/etc/fob/tpm-broker"
+)
 
-const tpmKeyPrefix = "FOB-TPM-1\n"
+const (
+	tpmKeyPrefix       = "FOB-TPM-1\n"
+	brokerKeyPrefix    = "FOB-TPM-2\n"
+	tpmFamilyPrefix    = "FOB-TPM-"
+	brokerTicketPrefix = "FOB-BROKER-KEY-1-"
+)
+
+func brokerConfigured() (bool, error) {
+	_, err := os.Lstat(tpmBrokerPolicy)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+type tpmHelper struct {
+	broker bool
+}
+
+func (h tpmHelper) keyPrefix() string {
+	if h.broker {
+		return brokerKeyPrefix
+	}
+	return tpmKeyPrefix
+}
+
+// Preserve safe helper exit categories, without including any subprocess data.
+func (h tpmHelper) failure(err error) error {
+	if h.broker {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			// These statuses are part of the fob-tpm helper ABI.
+			switch exit.ExitCode() {
+			case 20:
+				return errors.New("Fob TPM broker unavailable: check fob-tpm.socket")
+			case 21:
+				return errors.New("Fob TPM broker denied access: check the configured client account and its key")
+			case 22:
+				return errors.New("Fob TPM broker cannot access or use its TPM device")
+			case 23:
+				return errors.New("Fob TPM broker cannot use its private key state")
+			case 24:
+				return errors.New("Fob TPM broker could not unwrap this credential's file key")
+			}
+		}
+		return fmt.Errorf("Fob TPM broker operation failed: %w", err)
+	}
+	device, openErr := os.OpenFile("/dev/tpmrm0", os.O_RDWR, 0)
+	if openErr != nil {
+		return fmt.Errorf("direct TPM access: %v; restricted hosts require the Fob TPM broker: %w", openErr, err)
+	}
+	device.Close()
+	return err
+}
 
 type tpm struct{}
 
-func tpmPlugin(ctx context.Context) (string, error) {
-	path, err := exec.LookPath(agePluginTPMPath)
+func (h tpmHelper) plugin(ctx context.Context) (string, error) {
+	program, version := agePluginTPMPath, "+fob-hmac.1"
+	if h.broker {
+		program, version = tpmBrokerPath, "+fob-broker.1"
+	}
+	path, err := exec.LookPath(program)
 	if err != nil {
 		return "", err
 	}
@@ -34,14 +99,19 @@ func tpmPlugin(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !bytes.HasSuffix(bytes.TrimSpace(out), []byte("+fob-hmac.1")) {
-		return "", errors.New("the TPM store requires Fob's age-plugin-tpm with file-descriptor PIN support")
+	if !bytes.HasSuffix(bytes.TrimSpace(out), []byte(version)) {
+		return "", fmt.Errorf("the TPM store requires %s with %s support", program, version)
 	}
 	return path, nil
 }
 
 func (tpm) newKey(ctx context.Context) ([]byte, error) {
-	path, err := tpmPlugin(ctx)
+	broker, err := brokerConfigured()
+	if err != nil {
+		return nil, err
+	}
+	helper := tpmHelper{broker: broker}
+	path, err := helper.plugin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -61,10 +131,10 @@ func (tpm) newKey(ctx context.Context) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, "--fob-generate")
 	generated, err := runWithIdentity(cmd, frame[:], nil, false)
 	if err != nil {
-		return nil, fmt.Errorf("generate TPM identity: %w", err)
+		return nil, fmt.Errorf("generate TPM identity: %w", helper.failure(err))
 	}
 	defer clear(generated)
-	if _, _, err := parseTPMIdentity(generated); err != nil {
+	if _, _, err := helper.parseIdentity(generated); err != nil {
 		return nil, err
 	}
 
@@ -78,15 +148,16 @@ func (tpm) newKey(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("wrap TPM authorization for this user: %w", err)
 	}
-	return append([]byte(tpmKeyPrefix), sealed...), nil
+	return append([]byte(helper.keyPrefix()), sealed...), nil
 }
 
 func (tpm) identity(ctx context.Context, key []byte) (ageIdentity, error) {
-	sealed, ok := bytes.CutPrefix(key, []byte(tpmKeyPrefix))
+	helper := tpmHelper{broker: bytes.HasPrefix(key, []byte(brokerKeyPrefix))}
+	sealed, ok := bytes.CutPrefix(key, []byte(helper.keyPrefix()))
 	if !ok || len(bytes.TrimSpace(sealed)) == 0 {
 		return ageIdentity{}, errors.New("invalid TPM store key")
 	}
-	path, err := tpmPlugin(ctx)
+	path, err := helper.plugin(ctx)
 	if err != nil {
 		return ageIdentity{}, err
 	}
@@ -99,7 +170,7 @@ func (tpm) identity(ctx context.Context, key []byte) (ageIdentity, error) {
 	if !ok || len(pin) != 32 || !onlyChars(pin, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") {
 		return ageIdentity{}, errors.New("invalid TPM store authorization")
 	}
-	identity, recipient, err := parseTPMIdentity(generated)
+	identity, recipient, err := helper.parseIdentity(generated)
 	if err != nil {
 		return ageIdentity{}, err
 	}
@@ -108,13 +179,14 @@ func (tpm) identity(ctx context.Context, key []byte) (ageIdentity, error) {
 		plugin:    path,
 		recipient: string(recipient),
 		pin:       bytes.Clone(pin),
+		tpm:       helper,
 	}, nil
 }
 
 // Accept one TPM identity and its native tag recipient. age validates the
 // recipient during encryption. The TPM helper parses the identity and checks
 // its version and PIN status before performing a private-key operation.
-func parseTPMIdentity(generated []byte) (identity, recipient []byte, err error) {
+func (h tpmHelper) parseIdentity(generated []byte) (identity, recipient []byte, err error) {
 	const bech32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 	invalid := errors.New("invalid TPM identity or recipient")
 	for line := range bytes.SplitSeq(generated, []byte{'\n'}) {
@@ -129,8 +201,12 @@ func parseTPMIdentity(generated []byte) (identity, recipient []byte, err error) 
 		case len(line) == 0 || line[0] == '#':
 			continue
 		default:
-			payload, ok := bytes.CutPrefix(line, []byte("AGE-PLUGIN-TPM-1"))
-			if identity != nil || !ok || len(payload) == 0 || !onlyChars(payload, "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L") {
+			prefix, alphabet := "AGE-PLUGIN-TPM-1", "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L"
+			if h.broker {
+				prefix, alphabet = brokerTicketPrefix, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+			}
+			payload, ok := bytes.CutPrefix(line, []byte(prefix))
+			if identity != nil || !ok || len(payload) == 0 || !onlyChars(payload, alphabet) {
 				return nil, nil, invalid
 			}
 			identity = line

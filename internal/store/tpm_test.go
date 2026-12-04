@@ -9,9 +9,12 @@ import (
 )
 
 func TestTPMPluginAndSystemdTransport(t *testing.T) {
-	originalPlugin, originalCreds := agePluginTPMPath, systemdCredsPath
-	t.Cleanup(func() { agePluginTPMPath, systemdCredsPath = originalPlugin, originalCreds })
+	originalPlugin, originalCreds, originalPolicy := agePluginTPMPath, systemdCredsPath, tpmBrokerPolicy
+	t.Cleanup(func() {
+		agePluginTPMPath, systemdCredsPath, tpmBrokerPolicy = originalPlugin, originalCreds, originalPolicy
+	})
 	dir := t.TempDir()
+	tpmBrokerPolicy = filepath.Join(dir, "policy")
 	write := func(name, script string) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
@@ -134,8 +137,78 @@ func TestTPMIdentityRejectsUnexpectedKeyMaterial(t *testing.T) {
 		valid + "AGE-PLUGIN-TPM-1QGQS9\n",
 		valid + "AGE-SECRET-KEY-1X\n",
 	} {
-		if _, _, err := parseTPMIdentity([]byte(input)); err == nil {
+		if _, _, err := (tpmHelper{}).parseIdentity([]byte(input)); err == nil {
 			t.Fatal("an identity with an invalid handle or recipient set was accepted")
 		}
+	}
+}
+
+func TestBrokerKeysRemainPinnedWhenPolicyChanges(t *testing.T) {
+	restorePlugin, restoreBroker := agePluginTPMPath, tpmBrokerPath
+	restorePolicy, restoreSystemd := tpmBrokerPolicy, systemdCredsPath
+	t.Cleanup(func() {
+		agePluginTPMPath, tpmBrokerPath = restorePlugin, restoreBroker
+		tpmBrokerPolicy, systemdCredsPath = restorePolicy, restoreSystemd
+	})
+	dir := t.TempDir()
+	tpmBrokerPolicy = filepath.Join(dir, "broker-policy")
+	if err := os.WriteFile(tpmBrokerPolicy, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(name, script string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nset -eu\n"+script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	tpmBrokerPath = write("broker", `
+case "$1" in
+  --version) echo "fob-tpm+fob-broker.1";;
+  --fob-generate)
+    read -r pin <&3
+    test "${#pin}" = 32
+    printf '%s\n' '# Recipient: age1tag1qy' 'FOB-BROKER-KEY-1-c3ludGhldGlj';;
+  *) exit 1;;
+esac
+`)
+	agePluginTPMPath = write("direct", `test "$1" = --version && echo "direct+fob-hmac.1"`)
+	systemdCredsPath = write("systemd", "cat")
+	k := tpm{}
+	v2, err := k.newKey(t.Context())
+	if err != nil || !bytes.HasPrefix(v2, []byte(brokerKeyPrefix)) {
+		t.Fatalf("broker enrollment: %v", err)
+	}
+	id, err := k.identity(t.Context(), v2)
+	if err != nil || id.plugin != tpmBrokerPath {
+		t.Fatalf("broker identity: %v", err)
+	}
+	tampered := bytes.Replace(v2, []byte(brokerKeyPrefix), []byte(tpmKeyPrefix), 1)
+	if _, err := k.identity(t.Context(), tampered); err == nil {
+		t.Fatal("direct transport accepted a broker ticket")
+	}
+	v1 := []byte(tpmKeyPrefix + strings.Repeat("X", 32) + "\n# Recipient: age1tag1qy\nAGE-PLUGIN-TPM-1QGQSRPY\n")
+	id, err = k.identity(t.Context(), v1)
+	if err != nil || id.plugin != agePluginTPMPath {
+		t.Fatalf("direct identity under broker policy: %v", err)
+	}
+	if err := os.Remove(tpmBrokerPolicy); err != nil {
+		t.Fatal(err)
+	}
+	id, err = k.identity(t.Context(), v2)
+	if err != nil || id.plugin != tpmBrokerPath {
+		t.Fatalf("lost broker pin: %v", err)
+	}
+	tpmBrokerPath = filepath.Join(dir, "missing")
+	if _, err := k.identity(t.Context(), v2); err == nil {
+		t.Fatal("opened broker key without its helper")
+	}
+	if err := os.WriteFile(tpmBrokerPolicy, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.newKey(t.Context()); err == nil {
+		t.Fatal("silent software or direct fallback")
 	}
 }

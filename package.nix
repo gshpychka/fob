@@ -19,7 +19,7 @@ buildGoModule {
     root = ./.;
     fileset = lib.fileset.unions [
       ./go.mod
-      (lib.fileset.fileFilter (file: file.hasExt "go") ./.)
+      (lib.fileset.difference (lib.fileset.fileFilter (file: file.hasExt "go") ./.) ./nix)
     ];
   };
 
@@ -36,6 +36,7 @@ buildGoModule {
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux [
     "-X github.com/gshpychka/fob/internal/store.agePluginTPMPath=${lib.getExe tpmPlugin}"
+    "-X github.com/gshpychka/fob/internal/store.tpmBrokerPath=${tpmPlugin}/bin/fob-tpm"
     "-X github.com/gshpychka/fob/internal/store.systemdCredsPath=${systemd}/bin/systemd-creds"
   ]
   # the Secure Enclave store exists only on macOS
