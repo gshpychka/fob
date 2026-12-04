@@ -16,6 +16,7 @@ import (
 // handles is a single age file-key stanza; the file body stays in the client.
 const maxFrame = 8192
 const maxTicket = 3072
+const stanzaType = "p256tagv2"
 
 type request struct {
 	Op     string      `json:"op"`
@@ -90,7 +91,7 @@ func validPIN(pin []byte) bool {
 }
 
 func validStanza(s *age.Stanza) bool {
-	if s == nil || s.Type != "p256tag" || len(s.Args) != 2 || len(s.Body) != 32 {
+	if s == nil || s.Type != stanzaType || len(s.Args) != 2 || len(s.Body) != 32 {
 		return false
 	}
 	b64 := base64.RawStdEncoding.Strict()

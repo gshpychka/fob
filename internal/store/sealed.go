@@ -94,7 +94,7 @@ func (id ageIdentity) encrypt(ctx context.Context, secret []byte) ([]byte, error
 	if id.recipient == "" {
 		return id.age(ctx, "--encrypt", secret)
 	}
-	cmd := exec.CommandContext(ctx, agePath, "--encrypt", "--recipient", id.recipient)
+	cmd := exec.CommandContext(ctx, tpmAgePath, "--encrypt", "--recipient", id.recipient)
 	ciphertext, err := runPrivate(cmd, secret)
 	if err != nil {
 		return nil, err

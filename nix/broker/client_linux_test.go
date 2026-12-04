@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -75,6 +76,18 @@ func TestClientKeepsFileContentsOutsideRPC(t *testing.T) {
 	})
 	if err != nil || requests != 1 || decrypted.String() != payload {
 		t.Fatalf("local decryption failed: %v, requests %d", err, requests)
+	}
+
+	// The legacy stanza has the same field sizes. Its type must stop the
+	// client before it sends any authorization to the broker.
+	stanzas, err := tag.Wrap(recipient.fileKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stanzas[0].Type = "p256tag"
+	noRPC := func(request) (response, error) { t.Fatal("unexpected request"); return response{}, nil }
+	if _, err := (&brokerIdentity{rpc: noRPC}).Unwrap(stanzas); !errors.Is(err, age.ErrIncorrectIdentity) {
+		t.Fatalf("unexpected result for legacy p256tag: %v", err)
 	}
 }
 

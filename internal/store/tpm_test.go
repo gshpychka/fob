@@ -35,7 +35,7 @@ func TestTPMPluginAndSystemdTransport(t *testing.T) {
 	agePluginTPMPath = write("age-plugin-tpm", clean+`
 test "$#" = 1
 case "$1" in
---version) echo "age-plugin-tpm version 1.0.1+fob-hmac.1" ;;
+--version) echo "age-plugin-tpm version 1.0.1+fob-hmac.2" ;;
 --fob-generate)
 	IFS= read -r pin <&3
 	test "${#pin}" = 32
@@ -115,12 +115,12 @@ exit 1
 
 	// Reopening an externally provisioned key must enforce the same helper
 	// capability check as generating a new one.
-	agePluginTPMPath = write("unpatched", `echo 'age-plugin-tpm version 1.0.1'`)
+	agePluginTPMPath = write("old-helper", `echo 'age-plugin-tpm version 1.0.1+fob-hmac.1'`)
 	if _, err := keeper.newKey(t.Context()); err == nil {
-		t.Fatal("an unpatched plugin was accepted for key generation")
+		t.Fatal("a legacy TPM helper was accepted for key generation")
 	}
 	if _, err := keeper.identity(t.Context(), key); err == nil {
-		t.Fatal("an unpatched plugin was accepted for a provisioned key")
+		t.Fatal("a legacy TPM helper was accepted for a provisioned key")
 	}
 }
 
@@ -166,7 +166,7 @@ func TestBrokerKeysRemainPinnedWhenPolicyChanges(t *testing.T) {
 	}
 	tpmBrokerPath = write("broker", `
 case "$1" in
-  --version) echo "fob-tpm+fob-broker.1";;
+  --version) echo "fob-tpm+fob-broker.2";;
   --fob-generate)
     read -r pin <&3
     test "${#pin}" = 32
@@ -174,7 +174,7 @@ case "$1" in
   *) exit 1;;
 esac
 `)
-	agePluginTPMPath = write("direct", `test "$1" = --version && echo "direct+fob-hmac.1"`)
+	agePluginTPMPath = write("direct", `test "$1" = --version && echo "direct+fob-hmac.2"`)
 	systemdCredsPath = write("systemd", "cat")
 	k := tpm{}
 	v2, err := k.newKey(t.Context())

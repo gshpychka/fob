@@ -1,6 +1,6 @@
 diff --git a/cmd/age-plugin-tpm/fob.go b/cmd/age-plugin-tpm/fob.go
 new file mode 100644
-index 0000000..147580d
+index 0000000..46e8c02
 --- /dev/null
 +++ b/cmd/age-plugin-tpm/fob.go
 @@ -0,0 +1,66 @@
@@ -62,8 +62,8 @@ index 0000000..147580d
 +	if !attrs.FixedTPM || !attrs.FixedParent || !attrs.SensitiveDataOrigin {
 +		return errors.New("Fob requires a non-migratable TPM-generated key")
 +	}
-+	i.Callbacks(nil, tpm, func() ([]byte, error) { return pin, nil })
-+	plaintext, err := age.Decrypt(input, i)
++	id := plugin.NewTPMTagIdentity(tpm, func() ([]byte, error) { return pin, nil }, i)
++	plaintext, err := age.Decrypt(input, id)
 +	if err != nil {
 +		return err
 +	}
@@ -72,10 +72,10 @@ index 0000000..147580d
 +}
 diff --git a/cmd/age-plugin-tpm/fob_test.go b/cmd/age-plugin-tpm/fob_test.go
 new file mode 100644
-index 0000000..e24eece
+index 0000000..0ae4b04
 --- /dev/null
 +++ b/cmd/age-plugin-tpm/fob_test.go
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,118 @@
 +package main
 +
 +import (
@@ -166,6 +166,19 @@ index 0000000..e24eece
 +	if plaintext, err := decrypt(w, pin); err != nil || plaintext != "fixture" {
 +		t.Fatalf("decrypt: %v", err)
 +	}
++	// A Fob identity can also be encoded as a legacy tpm-ecc recipient.
++	// The generic plugin supports that format, but the Fob path requires v2.
++	var legacy bytes.Buffer
++	old, err := age.Encrypt(&legacy, i.TPMRecipient())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := old.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := runFob(w, false, strings.NewReader(pin+"\n"+identity.String()), &legacy, io.Discard); err == nil {
++		t.Fatal("Fob accepted a tpm-ecc record")
++	}
 +	if _, err := decrypt(w, strings.Repeat("X", 32)); err == nil {
 +		t.Fatal("decryption accepted the wrong authorization")
 +	}
@@ -182,7 +195,7 @@ index 0000000..e24eece
 +	}
 +}
 diff --git a/cmd/age-plugin-tpm/main.go b/cmd/age-plugin-tpm/main.go
-index 98d580f..e2f3bb4 100644
+index 98d580f..a8c5b9a 100644
 --- a/cmd/age-plugin-tpm/main.go
 +++ b/cmd/age-plugin-tpm/main.go
 @@ -17,6 +17,8 @@ import (
@@ -199,7 +212,7 @@ index 98d580f..e2f3bb4 100644
  		Long:    "age-plugin-tpm is a tool to generate age compatible identities backed by a TPM.",
  		Example: example,
 -		Version: version,
-+		Version: version + "+fob-hmac.1",
++		Version: version + "+fob-hmac.2",
  		RunE:    RunPlugin,
  	}
  )
@@ -213,17 +226,153 @@ index 98d580f..e2f3bb4 100644
  	switch pluginOptions.AgePlugin {
  	case "recipient-v1":
  		plugin.Log.Println("Got recipient-v1")
-@@ -244,6 +249,10 @@ func pluginFlags(cmd *cobra.Command, opts *PluginOptions) {
- 	// Old style recipient
- 	flags.BoolVar(&pluginOptions.OldStyleRecipient, "tpm-recipient", false, "Use the old-style tpm recipient instead of the new p256tag recipient.")
+@@ -242,7 +247,11 @@ func pluginFlags(cmd *cobra.Command, opts *PluginOptions) {
+ 	flags.StringVar(&pluginOptions.LogFile, "log-file", "", "Logging file for debug output")
  
+ 	// Old style recipient
+-	flags.BoolVar(&pluginOptions.OldStyleRecipient, "tpm-recipient", false, "Use the old-style tpm recipient instead of the new p256tag recipient.")
++	flags.BoolVar(&pluginOptions.OldStyleRecipient, "tpm-recipient", false, "Use the old-style tpm recipient instead of the tagged recipient.")
++
 +	flags.BoolVar(&opts.FobGenerate, "fob-generate", false, "Generate a Fob TPM identity using authorization on fd 3.")
 +	flags.BoolVar(&opts.FobDecrypt, "fob-decrypt", false, "Decrypt stdin with Fob authorization and identity on fd 3.")
 +	cmd.MarkFlagsMutuallyExclusive("fob-generate", "fob-decrypt")
-+
+ 
  	// Hidden commands
  	flags.BoolVar(&pluginOptions.Decrypt, "decrypt", false, "wip")
- 	flags.BoolVar(&pluginOptions.Encrypt, "encrypt", false, "wip")
+diff --git a/go.mod b/go.mod
+index d1e42f2..6b10ad3 100644
+--- a/go.mod
++++ b/go.mod
+@@ -3,20 +3,20 @@ module github.com/foxboron/age-plugin-tpm
+ go 1.25.0
+ 
+ require (
+-	filippo.io/age v1.3.0
++	filippo.io/age v1.4.0
+ 	filippo.io/hpke v0.4.0
+ 	filippo.io/nistec v0.0.4
+ 	github.com/google/go-tpm v0.9.7
+ 	github.com/google/go-tpm-tools v0.4.7
+-	github.com/rogpeppe/go-internal v1.14.1
++	github.com/rogpeppe/go-internal v1.16.0
+ 	github.com/spf13/cobra v1.10.2
+-	golang.org/x/crypto v0.46.0
+-	golang.org/x/term v0.38.0
++	golang.org/x/crypto v0.55.0
++	golang.org/x/term v0.45.0
+ )
+ 
+ require (
+ 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+ 	github.com/spf13/pflag v1.0.10 // indirect
+-	golang.org/x/sys v0.39.0 // indirect
+-	golang.org/x/tools v0.39.0 // indirect
++	golang.org/x/sys v0.47.0 // indirect
++	golang.org/x/tools v0.49.0 // indirect
+ )
+diff --git a/go.sum b/go.sum
+index aa68425..137b358 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,7 +1,7 @@
+-c2sp.org/CCTV/age v0.0.0-20251208015420-e9274a7bdbfd h1:ZLsPO6WdZ5zatV4UfVpr7oAwLGRZ+sebTUruuM4Ra3M=
+-c2sp.org/CCTV/age v0.0.0-20251208015420-e9274a7bdbfd/go.mod h1:SrHC2C7r5GkDk8R+NFVzYy/sdj0Ypg9htaPXQq5Cqeo=
+-filippo.io/age v1.3.0 h1:Pd+kiLApjp+OlJ6bBvmioX2QABosEeTxXgl0rpKwqF0=
+-filippo.io/age v1.3.0/go.mod h1:EZorDTYUxt836i3zdori5IJX/v2Lj6kWFU0cfh6C0D4=
++c2sp.org/CCTV/age v0.0.0-20260829155415-4448f2097b2d h1:Blprhc2SbChNZtWcU+BLTM4YdoqYAS9V7cJgOwJKyAs=
++c2sp.org/CCTV/age v0.0.0-20260829155415-4448f2097b2d/go.mod h1:SrHC2C7r5GkDk8R+NFVzYy/sdj0Ypg9htaPXQq5Cqeo=
++filippo.io/age v1.4.0 h1:1WiolPTPrUqRHJEnqIBkUs31omwmDJTLFwVln7MHorI=
++filippo.io/age v1.4.0/go.mod h1:TH/Yr2sSRhCKbaH4XPxpUV0Us8Gv6txYUpiZQWz8Evk=
+ filippo.io/hpke v0.4.0 h1:p575VVQ6ted4pL+it6M00V/f2qTZITO0zgmdKCkd5+A=
+ filippo.io/hpke v0.4.0/go.mod h1:EmAN849/P3qdeK+PCMkDpDm83vRHM5cDipBJ8xbQLVY=
+ filippo.io/nistec v0.0.4 h1:F14ZHT5htWlMnQVPndX9ro9arf56cBhQxq4LnDI491s=
+@@ -23,8 +23,8 @@ github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+ github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+ github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
+ github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
+-github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
+-github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
++github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
++github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
+ github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
+ github.com/spf13/cobra v1.10.2 h1:DMTTonx5m65Ic0GOoRY2c16WCbHxOOw6xxezuLaBpcU=
+ github.com/spf13/cobra v1.10.2/go.mod h1:7C1pvHqHw5A4vrJfjNwvOdzYu0Gml16OCs2GRiTUUS4=
+@@ -34,14 +34,14 @@ github.com/spf13/pflag v1.0.10/go.mod h1:McXfInJRrz4CZXVZOBLb0bTZqETkiAhM9Iw0y3A
+ go.uber.org/multierr v1.11.0 h1:blXXJkSxSSfBVBlC76pxqeO+LN3aDfLQo+309xJstO0=
+ go.uber.org/multierr v1.11.0/go.mod h1:20+QtiLqy0Nd6FdQB9TLXag12DsQkrbs3htMFfDN80Y=
+ go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
+-golang.org/x/crypto v0.46.0 h1:cKRW/pmt1pKAfetfu+RCEvjvZkA9RimPbh7bhFjGVBU=
+-golang.org/x/crypto v0.46.0/go.mod h1:Evb/oLKmMraqjZ2iQTwDwvCtJkczlDuTmdJXoZVzqU0=
+-golang.org/x/sys v0.39.0 h1:CvCKL8MeisomCi6qNZ+wbb0DN9E5AATixKsvNtMoMFk=
+-golang.org/x/sys v0.39.0/go.mod h1:OgkHotnGiDImocRcuBABYBEXf8A9a87e/uXjp9XT3ks=
+-golang.org/x/term v0.38.0 h1:PQ5pkm/rLO6HnxFR7N2lJHOZX6Kez5Y1gDSJla6jo7Q=
+-golang.org/x/term v0.38.0/go.mod h1:bSEAKrOT1W+VSu9TSCMtoGEOUcKxOKgl3LE5QEF/xVg=
+-golang.org/x/tools v0.39.0 h1:ik4ho21kwuQln40uelmciQPp9SipgNDdrafrYA4TmQQ=
+-golang.org/x/tools v0.39.0/go.mod h1:JnefbkDPyD8UU2kI5fuf8ZX4/yUeh9W877ZeBONxUqQ=
++golang.org/x/crypto v0.55.0 h1:+KWHjbgOaAQ66dh/YlkZKHlz9ZUlq61AFirAR9ntP8M=
++golang.org/x/crypto v0.55.0/go.mod h1:uq0V9dE/fzQuJtbnL+2EhWOE63vo164FY8xqEnV9xis=
++golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
++golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
++golang.org/x/term v0.45.0 h1:NwWyBmoJCbfTHpxrWoZ9C6/VxOf7ic219I8xZZFdrf0=
++golang.org/x/term v0.45.0/go.mod h1:9aqxs0blBcrm/n0L9QW0aRVD+ktan8ssZromtqJC43w=
++golang.org/x/tools v0.49.0 h1:3NI7VXzL9+1WZD52Dx2ttoPwD5DWrFGpl9mFZDlmisI=
++golang.org/x/tools v0.49.0/go.mod h1:SJNXV9DBKT0UbdttsQjbfJlAE/q+y36++zo3uL3N0Oo=
+ google.golang.org/protobuf v1.35.1 h1:m3LfL6/Ca+fqnjnlqQXNpFPABW1UD7mjh8KO2mKFytA=
+ google.golang.org/protobuf v1.35.1/go.mod h1:9fA7Ob0pmnwhb644+1+CVWFRbNajQ6iRojtC/QF5bRE=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+diff --git a/plugin/identity.go b/plugin/identity.go
+index a4b1c10..75bbcec 100644
+--- a/plugin/identity.go
++++ b/plugin/identity.go
+@@ -73,7 +73,7 @@ func (i *Identity) Unwrap(stanzas []*age.Stanza) (fileKey []byte, err error) {
+ 	var resp age.Identity
+ 	for _, stanza := range stanzas {
+ 		switch stanza.Type {
+-		case "p256tag":
++		case "p256tagv2":
+ 			resp = NewTPMTagIdentity(i.tpm, i.pin, i)
+ 		case "tpm-ecc":
+ 			if i.p != nil {
+diff --git a/plugin/tagidentity.go b/plugin/tagidentity.go
+index 3929465..c6aee4c 100644
+--- a/plugin/tagidentity.go
++++ b/plugin/tagidentity.go
+@@ -11,7 +11,7 @@ import (
+ 	"github.com/google/go-tpm/tpm2/transport"
+ )
+ 
+-// TPMTagIdentity implements the p256tag identity handler
++// TPMTagIdentity unwraps p256tagv2 stanzas through the TPM.
+ type TPMTagIdentity struct {
+ 	tpm      transport.TPMCloser
+ 	identity *Identity
+@@ -25,7 +25,7 @@ func NewTPMTagIdentity(tpm transport.TPMCloser, pin func() ([]byte, error), iden
+ var _ age.Identity = &TPMTagIdentity{}
+ 
+ func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
+-	if len(block.Args) < 2 || block.Type != "p256tag" {
++	if len(block.Args) != 2 || block.Type != "p256tagv2" {
+ 		return nil, age.ErrIncorrectIdentity
+ 	}
+ 
+@@ -44,7 +44,7 @@ func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
+ 		return nil, fmt.Errorf("unwrap: failed to get recipient from identity %v", err)
+ 	}
+ 
+-	itag, err := rsp.Tag(sessionKey)
++	itag, err := rsp.TagV2(sessionKey)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("unwrap: failed to get tag from recipient: %v", err)
+ 	}
+@@ -65,7 +65,7 @@ func (t *TPMTagIdentity) unwrap(block *age.Stanza) ([]byte, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to unwrap file key: %v", err)
+ 	}
+-	r, err := hpke.NewRecipient(sessionKey, k, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte("age-encryption.org/p256tag"))
++	r, err := hpke.NewRecipient(sessionKey, k, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), []byte("age-encryption.org/p256tagv2"))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to unwrap file key: %v", err)
+ 	}
 diff --git a/plugin/tpmkeyexchange.go b/plugin/tpmkeyexchange.go
 index ef3abd7..00f0817 100644
 --- a/plugin/tpmkeyexchange.go

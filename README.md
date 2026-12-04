@@ -29,7 +29,7 @@ $ go install github.com/gshpychka/fob@latest
 A build by Go runs [fzf](https://github.com/junegunn/fzf) 0.61 or later and
 [age](https://age-encryption.org) from the `PATH`, and on macOS
 [age-plugin-se](https://github.com/remko/age-plugin-se) as well. On Linux,
-the TPM backend requires age 1.3 or later, `systemd-creds` 259 or later,
+the TPM backend requires age 1.4 or later, `systemd-creds` 259 or later,
 and the Fob build of age-plugin-tpm. The Nix package includes these tools.
 For a Go installation, apply [Fob's plugin patch](nix/age-plugin-tpm-hmac.patch)
 in an [age-plugin-tpm v1.0.1 checkout](https://github.com/Foxboron/age-plugin-tpm/tree/v1.0.1)
@@ -113,6 +113,12 @@ unwraps the package. For decryption it passes the authorization and handle to
 the plugin over an anonymous pipe. The TPM authenticates the operation with a
 salted HMAC session and returns the encrypted ECDH result to the plugin. Before
 replacing a credential, Fob verifies the new ciphertext with the TPM.
+
+TPM records use age's `p256tagv2` format. An observer needs the public
+recipient to recognize that key from a record's encryption header. Existing TPM keys
+and SOPS packages work with this format. If your store contains old
+`p256tag` records, start with an empty store and sign in again using the
+same key.
 
 The PIN and plaintext credential exist in process memory during use. Fob clears
 its temporary authorization buffers when each operation finishes. The caller of

@@ -156,10 +156,10 @@ type brokerIdentity struct {
 }
 
 func (i *brokerIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
-	// Fob writes one p256tag recipient. age may add unrelated grease stanzas.
+	// Fob writes one p256tagv2 recipient. age may add unrelated grease stanzas.
 	var matched *age.Stanza
 	for _, s := range stanzas {
-		if s.Type != "p256tag" {
+		if s.Type != stanzaType {
 			continue
 		}
 		if matched != nil || !validStanza(s) {

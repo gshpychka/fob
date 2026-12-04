@@ -10,7 +10,7 @@ func main() {
 	var err error
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "--version":
-		fmt.Println("fob-tpm+fob-broker.1")
+		fmt.Println("fob-tpm+fob-broker.2")
 	case len(os.Args) == 3 && os.Args[1] == "serve":
 		err = serve(os.Args[2])
 	case len(os.Args) == 2 && (os.Args[1] == "--fob-generate" || os.Args[1] == "--fob-decrypt"):

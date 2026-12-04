@@ -77,6 +77,11 @@ pkgs.testers.runNixOSTest {
     def creds(user, state):
         return as_user(user, f"XDG_STATE_HOME={state} {role}")
 
+    def check_record_format(node, state):
+        path = f"{state}/fob/secrets/role.111111111111.Reader"
+        node.succeed(f"grep -a -q '^-> p256tagv2 ' {path}")
+        node.fail(f"grep -a -q '^-> p256tag ' {path}")
+
     for user in ["alice", "bob"]:
         machine.fail(as_user(user, "exec 4<>/dev/tpmrm0"))
         assert "tss" not in machine.succeed(f"id -nG {user}").split()
@@ -93,6 +98,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed(as_user("alice", f"chmod 600 {socket}"))
 
     machine.succeed(as_user("alice", "${seed}/bin/seed " + state + "/fob"))
+    check_record_format(machine, state)
     assert machine.succeed(f"head -n1 {state}/fob/key").strip() == "FOB-TPM-2"
     assert json.loads(machine.succeed(f"cat {state}/fob/store.json"))["backend"] == "tpm"
     assert json.loads(machine.succeed(creds("alice", state)))["AccessKeyId"] == "fixture"
@@ -189,6 +195,7 @@ pkgs.testers.runNixOSTest {
     direct.succeed("systemd-creds setup")
     legacy_tpm = "/home/deviceuser/state"
     direct.succeed(as_user("deviceuser", "${seed}/bin/seed " + legacy_tpm + "/fob"))
+    check_record_format(direct, legacy_tpm)
     assert direct.succeed(f"head -n1 {legacy_tpm}/fob/key").strip() == "FOB-TPM-1"
     assert json.loads(direct.succeed(creds("deviceuser", legacy_tpm)))["AccessKeyId"] == "fixture"
     direct.shutdown()

@@ -33,7 +33,9 @@
           packages = [
             pkgs.gopls
             pkgs.fzf
-            pkgs.age
+            (
+              if pkgs.stdenv.hostPlatform.isLinux then pkgs.callPackage ./nix/age-tpm-writer.nix { } else pkgs.age
+            )
           ]
           ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             (pkgs.callPackage ./nix/age-plugin-tpm.nix { })

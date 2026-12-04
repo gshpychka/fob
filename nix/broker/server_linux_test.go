@@ -82,6 +82,7 @@ func TestIssuedKeysAndTickets(t *testing.T) {
 		{"extra stanza arg", uid, func(r *request) { s := *r.Stanza; s.Args = append(slices.Clone(s.Args), "extra"); r.Stanza = &s }},
 		{"oversized stanza body", uid, func(r *request) { s := *r.Stanza; s.Body = make([]byte, 33); r.Stanza = &s }},
 		{"different stanza type", uid, func(r *request) { s := *r.Stanza; s.Type = "tpm-ecc"; r.Stanza = &s }},
+		{"legacy p256tag", uid, func(r *request) { s := *r.Stanza; s.Type = "p256tag"; r.Stanza = &s }},
 		{"invalid PIN", uid, func(r *request) { r.PIN = nil }},
 		{"generate with client handle", uid, func(r *request) { r.Op = "generate" }},
 	} {
@@ -191,7 +192,7 @@ func TestWireLimits(t *testing.T) {
 			t.Error("accepted extraneous request data")
 		}
 	}
-	if validStanza(&age.Stanza{Type: "p256tag", Args: []string{"AAAAAA", "bad"}, Body: make([]byte, 32)}) {
+	if validStanza(&age.Stanza{Type: "p256tagv2", Args: []string{"AAAAAA", "bad"}, Body: make([]byte, 32)}) {
 		t.Error("accepted malformed P-256 point")
 	}
 }

@@ -10,6 +10,7 @@
 }:
 let
   tpmPlugin = callPackage ./nix/age-plugin-tpm.nix { };
+  tpmAge = callPackage ./nix/age-tpm-writer.nix { };
 in
 buildGoModule {
   pname = "fob";
@@ -35,6 +36,7 @@ buildGoModule {
     "-X github.com/gshpychka/fob/internal/store.ageKeygenPath=${age}/bin/age-keygen"
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux [
+    "-X github.com/gshpychka/fob/internal/store.tpmAgePath=${lib.getExe tpmAge}"
     "-X github.com/gshpychka/fob/internal/store.agePluginTPMPath=${lib.getExe tpmPlugin}"
     "-X github.com/gshpychka/fob/internal/store.tpmBrokerPath=${tpmPlugin}/bin/fob-tpm"
     "-X github.com/gshpychka/fob/internal/store.systemdCredsPath=${systemd}/bin/systemd-creds"

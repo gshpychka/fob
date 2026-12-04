@@ -17,6 +17,7 @@ import (
 // The packaged plugin adds descriptor-based authorization and a salted HMAC
 // authorization session for the private-key operation.
 var (
+	tpmAgePath       = "age"
 	agePluginTPMPath = "age-plugin-tpm"
 	tpmBrokerPath    = "fob-tpm"
 	// NixOS installs this marker alongside the socket policy. Socket failure
@@ -82,9 +83,9 @@ func (h tpmHelper) failure(err error) error {
 type tpm struct{}
 
 func (h tpmHelper) plugin(ctx context.Context) (string, error) {
-	program, version := agePluginTPMPath, "+fob-hmac.1"
+	program, version := agePluginTPMPath, "+fob-hmac.2"
 	if h.broker {
-		program, version = tpmBrokerPath, "+fob-broker.1"
+		program, version = tpmBrokerPath, "+fob-broker.2"
 	}
 	path, err := exec.LookPath(program)
 	if err != nil {
