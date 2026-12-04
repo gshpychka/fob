@@ -85,7 +85,7 @@ type tpm struct{}
 func (h tpmHelper) plugin(ctx context.Context) (string, error) {
 	program, version := agePluginTPMPath, "+fob-hmac.2"
 	if h.broker {
-		program, version = tpmBrokerPath, "+fob-broker.2"
+		program, version = tpmBrokerPath, "+fob-broker.3"
 	}
 	path, err := exec.LookPath(program)
 	if err != nil {
@@ -175,8 +175,16 @@ func (tpm) identity(ctx context.Context, key []byte) (ageIdentity, error) {
 	if err != nil {
 		return ageIdentity{}, err
 	}
+	data := make([]byte, 0, len(recipient)+len(identity)+2)
+	if helper.broker {
+		// The client verifies recipient tags using the public key authenticated
+		// in the same systemd credential as the ticket.
+		data = append(data, recipient...)
+		data = append(data, '\n')
+	}
+	data = append(data, identity...)
 	return ageIdentity{
-		data:      append(bytes.Clone(identity), '\n'),
+		data:      append(data, '\n'),
 		plugin:    path,
 		recipient: string(recipient),
 		pin:       bytes.Clone(pin),

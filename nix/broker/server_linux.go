@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"filippo.io/age"
+	"filippo.io/hpke"
 	"github.com/foxboron/age-plugin-tpm/plugin"
 	"github.com/google/go-tpm/tpm2/transport"
 	"github.com/google/go-tpm/tpm2/transport/linuxtpm"
@@ -24,11 +26,15 @@ import (
 const stateDirectory = "/var/lib/fob-tpm"
 
 type worker struct {
-	stateDir string
-	openTPM  func() (transport.TPMCloser, error)
+	stateDir   string
+	openTPM    func() (transport.TPMCloser, error)
+	legacyInfo []byte
 }
 
-func serve(username string) error {
+func serve(username string, legacyInfo []byte) error {
+	if len(legacyInfo) > maxInfo {
+		return errors.New("invalid legacy broker context")
+	}
 	u, err := user.Lookup(username)
 	if err != nil {
 		return errors.New("cannot resolve the broker client account")
@@ -47,26 +53,12 @@ func serve(username string) error {
 		return errors.New("broker requires a Unix peer")
 	}
 	plugin.SetLogger(io.Discard)
-	w := worker{stateDirectory, func() (transport.TPMCloser, error) { return linuxtpm.Open("/dev/tpmrm0") }}
+	w := worker{
+		stateDir:   stateDirectory,
+		openTPM:    func() (transport.TPMCloser, error) { return linuxtpm.Open("/dev/tpmrm0") },
+		legacyInfo: legacyInfo,
+	}
 	return w.serveConn(conn, uint32(uid))
-}
-
-func peerUID(conn *net.UnixConn) (uint32, error) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return 0, err
-	}
-	var cred *syscall.Ucred
-	var sockErr error
-	if err := raw.Control(func(fd uintptr) {
-		cred, sockErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-	}); err != nil {
-		return 0, err
-	}
-	if sockErr != nil {
-		return 0, sockErr
-	}
-	return cred.Uid, nil
 }
 
 func (w worker) serveConn(c *net.UnixConn, allowed uint32) error {
@@ -88,16 +80,19 @@ func (w worker) serveConn(c *net.UnixConn, allowed uint32) error {
 }
 
 func (w worker) handle(uid uint32, r request) response {
-	if !validPIN(r.PIN) {
+	if !validPIN(r.PIN) || len(r.Info) == 0 || len(r.Info) > maxInfo {
 		return response{Error: "invalid"}
 	}
 	switch r.Op {
 	case "generate":
-		if r.Ticket != nil || r.Stanza != nil {
+		if r.Ticket != nil || r.Enc != nil || r.Ciphertext != nil {
 			return response{Error: "invalid"}
 		}
-	case "unwrap":
-		if len(r.Ticket) <= sha256.Size || len(r.Ticket) > maxTicket || !validStanza(r.Stanza) {
+	case "open":
+		if len(r.Ticket) <= sha256.Size || len(r.Ticket) > maxTicket || len(r.Enc) != 65 || len(r.Ciphertext) != 32 {
+			return response{Error: "invalid"}
+		}
+		if _, err := ecdh.P256().NewPublicKey(r.Enc); err != nil {
 			return response{Error: "invalid"}
 		}
 	default:
@@ -110,15 +105,19 @@ func (w worker) handle(uid uint32, r request) response {
 	defer clear(key)
 
 	var id *plugin.Identity
-	if r.Op == "unwrap" {
+	if r.Op == "open" {
 		// Only objects actually created by this broker for this UID and PIN
 		// reach the TPM. The caller never selects a device, parent or handle.
 		tag, native := r.Ticket[:sha256.Size], r.Ticket[sha256.Size:]
-		if !hmac.Equal(tag, ticketMAC(key, uid, r.PIN, native)) {
+		valid := hmac.Equal(tag, ticketMAC(key, uid, r.PIN, native, r.Info))
+		if !valid && bytes.Equal(w.legacyInfo, r.Info) {
+			valid = hmac.Equal(tag, ticketMAC(key, uid, r.PIN, native, nil))
+		}
+		if !valid {
 			return response{Error: "denied"}
 		}
 		id, err = plugin.DecodeIdentity(string(native))
-		if err != nil || !fobKey(id) {
+		if err != nil || !brokerKey(id) {
 			return response{Error: "denied"}
 		}
 	}
@@ -129,21 +128,28 @@ func (w worker) handle(uid uint32, r request) response {
 	}
 	defer tpm.Close()
 	if r.Op == "generate" {
-		id, recipient, err := plugin.CreateIdentity(tpm, r.PIN)
-		if err != nil || !fobKey(id) {
+		id, _, err := plugin.CreateIdentity(tpm, r.PIN)
+		if err != nil || !brokerKey(id) {
 			return response{Error: "device"}
 		}
 		native := []byte(id.String())
-		ticket := append(ticketMAC(key, uid, r.PIN, native), native...)
+		ticket := append(ticketMAC(key, uid, r.PIN, native, r.Info), native...)
 		if len(ticket) > maxTicket {
 			return response{Error: "device"}
 		}
-		return response{Ticket: ticket, Recipient: recipient.String()}
+		return response{Ticket: ticket, PublicKey: id.Publickey().Bytes()}
 	}
-	// This specific recipient implementation supports only the classic P-256
-	// tagged age stanza. It authenticates the file key before returning it.
-	identity := plugin.NewTPMTagIdentity(tpm, func() ([]byte, error) { return r.PIN, nil }, id)
-	fileKey, err := identity.Unwrap([]*age.Stanza{r.Stanza})
+	// A fresh base-mode HPKE context authenticates exactly one 16-byte key.
+	// The raw key agreement result stays inside the worker.
+	k, err := hpke.NewDHKEMPrivateKey(plugin.NewTPMKeyExchange(tpm, r.PIN, id))
+	if err != nil {
+		return response{Error: "unwrap"}
+	}
+	recipient, err := hpke.NewRecipient(r.Enc, k, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), r.Info)
+	if err != nil {
+		return response{Error: "unwrap"}
+	}
+	fileKey, err := recipient.Open(nil, r.Ciphertext)
 	if err != nil || len(fileKey) != 16 {
 		clear(fileKey)
 		return response{Error: "unwrap"}
@@ -151,7 +157,7 @@ func (w worker) handle(uid uint32, r request) response {
 	return response{FileKey: fileKey}
 }
 
-func fobKey(id *plugin.Identity) bool {
+func brokerKey(id *plugin.Identity) bool {
 	if id == nil || id.Version != 2 || !id.HasPIN() {
 		return false
 	}
@@ -163,11 +169,18 @@ func fobKey(id *plugin.Identity) bool {
 	return a.FixedTPM && a.FixedParent && a.SensitiveDataOrigin && a.UserWithAuth && a.Decrypt && !a.SignEncrypt
 }
 
-// UID is four bytes and the authorization is always 32 bytes. Both the
-// protocol domain and the complete wrapped native identity are authenticated.
-func ticketMAC(key []byte, uid uint32, pin, native []byte) []byte {
+// Legacy tickets have no embedded context binding. The administrator supplies
+// their one authorized context when enabling them. New tickets bind the HPKE
+// context at enrollment, under a separate MAC domain, with its length encoded.
+func ticketMAC(key []byte, uid uint32, pin, native, info []byte) []byte {
 	h := hmac.New(sha256.New, key)
-	h.Write([]byte("fob-tpm/broker-ticket/v1\x00"))
+	if info == nil {
+		h.Write([]byte("fob-tpm/broker-ticket/v1\x00"))
+	} else {
+		h.Write([]byte("fob-tpm/broker-ticket/v2\x00"))
+		h.Write(binary.BigEndian.AppendUint32(nil, uint32(len(info))))
+		h.Write(info)
+	}
 	h.Write(binary.BigEndian.AppendUint32(nil, uid))
 	h.Write(pin)
 	h.Write(native)

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 
 	"filippo.io/age"
 	"filippo.io/age/tag"
+	"filippo.io/nistec"
 )
 
 // Executable exit codes give Fob a bounded diagnostic without forwarding
@@ -45,6 +48,8 @@ func (b brokerFailure) Error() string {
 
 const socketPath = "/run/fob-tpm/broker.sock"
 const identityPrefix = "FOB-BROKER-KEY-1-"
+const stanzaType = "p256tagv2"
+const fileKeyInfo = "age-encryption.org/" + stanzaType
 
 // brokerRequest authenticates the root-created systemd listener before
 // transmitting authorization. Socket directory entries are managed by root.
@@ -97,7 +102,7 @@ func brokerRequest(req request) (response, error) {
 type exchange func(request) (response, error)
 
 func runClient(mode string, auth, input io.Reader, output io.Writer, rpc exchange) error {
-	// The parent supplies exactly one PIN line and, on decryption, a ticket.
+	// The parent supplies the PIN and, on decryption, the public recipient and ticket.
 	frame, err := io.ReadAll(io.LimitReader(auth, maxFrame+1))
 	if err != nil {
 		return err
@@ -112,19 +117,35 @@ func runClient(mode string, auth, input io.Reader, output io.Writer, rpc exchang
 		if len(identity) != 0 {
 			return errors.New("unexpected identity in generation request")
 		}
-		res, err := rpc(request{Op: "generate", PIN: pin})
+		res, err := rpc(request{Op: "generate", PIN: pin, Info: []byte(fileKeyInfo)})
 		if err != nil {
 			return err
 		}
 		defer clear(res.Ticket)
-		recipient, err := tag.ParseRecipient(res.Recipient)
-		if len(res.Ticket) == 0 || len(res.Ticket) > maxTicket || err != nil || recipient.Hybrid() {
+		defer clear(res.FileKey)
+		if res.FileKey != nil || len(res.Ticket) == 0 || len(res.Ticket) > maxTicket || len(res.PublicKey) != 65 {
 			return errors.New("invalid Fob broker enrollment response")
+		}
+		p, err := nistec.NewP256Point().SetBytes(res.PublicKey)
+		if err != nil {
+			return errors.New("invalid public key from Fob broker")
+		}
+		recipient, err := tag.NewClassicRecipient(p.BytesCompressed())
+		if err != nil {
+			return errors.New("invalid recipient for Fob broker key")
 		}
 		_, err = fmt.Fprintf(output, "# Recipient: %s\n%s%s\n", recipient.String(), identityPrefix, base64.RawURLEncoding.EncodeToString(res.Ticket))
 		return err
 	case "--fob-decrypt":
-		encoded, ok := bytes.CutPrefix(identity, []byte(identityPrefix))
+		public, ticketLine, ok := bytes.Cut(identity, []byte{'\n'})
+		if !ok {
+			return errors.New("missing Fob broker recipient")
+		}
+		recipient, err := tag.ParseRecipient(string(public))
+		if err != nil || recipient.Hybrid() {
+			return errors.New("invalid Fob broker recipient")
+		}
+		encoded, ok := bytes.CutPrefix(ticketLine, []byte(identityPrefix))
 		if !ok {
 			return errors.New("expected a Fob broker ticket")
 		}
@@ -138,7 +159,7 @@ func runClient(mode string, auth, input io.Reader, output io.Writer, rpc exchang
 		if err != nil || n == 0 || n > maxTicket {
 			return errors.New("invalid Fob broker ticket")
 		}
-		plain, err := age.Decrypt(input, &brokerIdentity{rpc: rpc, ticket: ticket[:n], pin: pin})
+		plain, err := age.Decrypt(input, &brokerIdentity{rpc: rpc, ticket: ticket[:n], pin: pin, recipient: recipient})
 		if err != nil {
 			return err
 		}
@@ -150,9 +171,10 @@ func runClient(mode string, auth, input io.Reader, output io.Writer, rpc exchang
 }
 
 type brokerIdentity struct {
-	rpc    exchange
-	ticket []byte
-	pin    []byte
+	rpc       exchange
+	ticket    []byte
+	pin       []byte
+	recipient *tag.Recipient
 }
 
 func (i *brokerIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
@@ -162,7 +184,7 @@ func (i *brokerIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 		if s.Type != stanzaType {
 			continue
 		}
-		if matched != nil || !validStanza(s) {
+		if matched != nil {
 			return nil, errors.New("invalid Fob age recipient stanza")
 		}
 		matched = s
@@ -170,12 +192,33 @@ func (i *brokerIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 	if matched == nil {
 		return nil, age.ErrIncorrectIdentity
 	}
-	res, err := i.rpc(request{Op: "unwrap", PIN: i.pin, Ticket: i.ticket, Stanza: matched})
+	b64 := base64.RawStdEncoding.Strict()
+	if len(matched.Args) != 2 || len(matched.Body) != 32 ||
+		len(matched.Args[0]) != b64.EncodedLen(4) || len(matched.Args[1]) != b64.EncodedLen(65) {
+		return nil, errors.New("invalid Fob age recipient stanza")
+	}
+	tagValue, err := b64.DecodeString(matched.Args[0])
+	if err != nil || len(tagValue) != 4 {
+		return nil, errors.New("invalid Fob age recipient tag")
+	}
+	enc, err := b64.DecodeString(matched.Args[1])
+	if err != nil || len(enc) != 65 {
+		return nil, errors.New("invalid Fob age encapsulated key")
+	}
+	if _, err := ecdh.P256().NewPublicKey(enc); err != nil {
+		return nil, errors.New("invalid Fob age encapsulated point")
+	}
+	want, err := i.recipient.TagV2(enc)
+	if err != nil || subtle.ConstantTimeCompare(want, tagValue) != 1 {
+		return nil, age.ErrIncorrectIdentity
+	}
+	res, err := i.rpc(request{Op: "open", PIN: i.pin, Ticket: i.ticket, Info: []byte(fileKeyInfo), Enc: enc, Ciphertext: matched.Body})
 	if err != nil {
 		return nil, err
 	}
-	if len(res.FileKey) != 16 {
+	if len(res.FileKey) != 16 || res.PublicKey != nil || res.Ticket != nil {
 		clear(res.FileKey)
+		clear(res.Ticket)
 		return nil, errors.New("invalid file key from Fob broker")
 	}
 	return res.FileKey, nil

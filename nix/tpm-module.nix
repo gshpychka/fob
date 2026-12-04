@@ -6,7 +6,7 @@
 }:
 let
   cfg = config.services.fob-tpm;
-  helper = pkgs.callPackage ./age-plugin-tpm.nix { };
+  worker = pkgs.callPackage ./tpm-key-broker.nix { };
   socket = "/run/fob-tpm/broker.sock";
   device = "/dev/tpmrm0";
 in
@@ -57,7 +57,9 @@ in
       description = "Fob TPM broker connection";
       unitConfig.CollectMode = "inactive-or-failed";
       serviceConfig = {
-        ExecStart = "${helper}/bin/fob-tpm serve ${cfg.user}";
+        # Previously issued tickets carry no HPKE context. Bind them to their
+        # original purpose. New tickets authenticate their own context.
+        ExecStart = "${lib.getExe worker} ${cfg.user} age-encryption.org/p256tagv2";
         StandardInput = "socket";
         StandardOutput = "null";
         StandardError = "journal";

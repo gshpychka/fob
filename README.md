@@ -31,13 +31,14 @@ A build by Go runs [fzf](https://github.com/junegunn/fzf) 0.61 or later and
 [age-plugin-se](https://github.com/remko/age-plugin-se) as well. On Linux,
 the TPM backend requires age 1.4 or later, `systemd-creds` 259 or later,
 and the Fob build of age-plugin-tpm. The Nix package includes these tools.
-For a Go installation, apply [Fob's plugin patch](nix/age-plugin-tpm-hmac.patch)
-in an [age-plugin-tpm v1.0.1 checkout](https://github.com/Foxboron/age-plugin-tpm/tree/v1.0.1)
-with `patch -p1 < /path/to/fob/nix/age-plugin-tpm-hmac.patch`.
-For direct-device access, install `./cmd/age-plugin-tpm` with Go.
-For broker access, copy `/path/to/fob/nix/broker/*.go` into `cmd/fob-tpm/`
-in that checkout and install `./cmd/fob-tpm`. Put the installed client
-on your `PATH`. The workstation module installs the system-side worker.
+For a Go installation, apply the [TPM key exchange patch](nix/tpm-key-exchange.patch)
+and then the [client patch](nix/age-plugin-tpm.patch) with `patch -p1` in an
+[age-plugin-tpm v1.0.1 checkout](https://github.com/Foxboron/age-plugin-tpm/tree/v1.0.1).
+For direct-device access, install `./cmd/age-plugin-tpm` with Go. For broker
+access, copy `wire.go`, `peer_linux.go`, `client_linux.go` and `main_linux.go`
+from Fob's `nix/broker/` into `cmd/fob-tpm/` in that checkout and install
+`./cmd/fob-tpm`. Put the installed client on your `PATH`. The workstation
+module installs the separate `tpm-key-broker` executable.
 
 A line in `~/.zshrc` or `~/.bashrc` lets `fob` set the shell's AWS profile:
 
@@ -143,13 +144,20 @@ systemd worker gets the TPM device permission. The account, Fob CLI, development
 shell and AWS SDK keep their ordinary permissions. Both the host module and the
 project's Fob package must support the broker.
 
-The worker checks the connecting UID on its Unix socket. It can create a
-Fob key and unwrap one age file key for an identity it issued to that UID.
-Its authentication tag covers the UID, identity and PIN. It checks the tag
-before using the identity. Credential payloads are decrypted in the caller's
-processes. A broker-issued key continues to require the broker if its socket
-is stopped. Keys previously enrolled through direct device access retain their
-original requirements.
+The project client reads the age header, checks the v2 recipient tag, and
+decrypts the credential payload. The host service creates TPM keys and opens
+a single authenticated 16-byte key using HPKE (P-256, HKDF-SHA256 and
+ChaCha20-Poly1305). At enrollment the client specifies the HPKE context,
+which identifies the intended use of the key. The service binds the context,
+the kernel-reported user ID, the TPM identity and the PIN into its ticket.
+Each request must match that ticket before the service uses the TPM.
+
+When upgrading from the previous broker, update the host service and project
+client together. Existing SOPS packages remain usable with the same broker
+state. Their tickets retain the HPKE context used by Fob when it wrote v2
+records. Future changes to the project record format can ship in the client
+while it uses the same service operations. A different HPKE context requires
+enrolling a key for that purpose.
 
 The worker keeps its ticket authentication key in
 `/var/lib/fob-tpm/broker.key`. Preserve this private state across host

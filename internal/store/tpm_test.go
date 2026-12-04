@@ -166,7 +166,7 @@ func TestBrokerKeysRemainPinnedWhenPolicyChanges(t *testing.T) {
 	}
 	tpmBrokerPath = write("broker", `
 case "$1" in
-  --version) echo "fob-tpm+fob-broker.2";;
+  --version) echo "fob-tpm+fob-broker.3";;
   --fob-generate)
     read -r pin <&3
     test "${#pin}" = 32
@@ -182,7 +182,7 @@ esac
 		t.Fatalf("broker enrollment: %v", err)
 	}
 	id, err := k.identity(t.Context(), v2)
-	if err != nil || id.plugin != tpmBrokerPath {
+	if err != nil || id.plugin != tpmBrokerPath || string(id.data) != "age1tag1qy\nFOB-BROKER-KEY-1-c3ludGhldGlj\n" {
 		t.Fatalf("broker identity: %v", err)
 	}
 	tampered := bytes.Replace(v2, []byte(brokerKeyPrefix), []byte(tpmKeyPrefix), 1)
